@@ -8,6 +8,7 @@ import chromadb
 import ollama
 import pymupdf
 import streamlit as st
+from PIL import Image, ImageOps
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
 
@@ -34,6 +35,14 @@ from config import (
 )
 from ingest import RASTER_IMG_EXTS, SUPPORTED_EXTS, build_index
 
+DOCS_ROOT = DOCS_DIR.resolve()
+_WS_RE = re.compile(r"\s+")
+_DEHYPHEN_RE = re.compile(r"-\s*\n\s*")
+_OPEN_THINK = "<think>"
+_CLOSE_THINK = "</think>"
+_MAX_UPLOAD_IMG_DIM = 1568
+_MAX_UPLOAD_IMG_BYTES = 1_000_000
+
 st.set_page_config(
     page_title="Local Hybrid RAG",
     page_icon="📚",
@@ -57,13 +66,18 @@ st.markdown(
 )
 
 
-# --- Cached Retrieval & File Rendering ---
+# --- Cached Clients, Retrieval & File I/O ---
+@st.cache_resource
+def get_ollama_client() -> ollama.Client:
+    return ollama.Client()
+
+
 @st.cache_resource(show_spinner="Lade ChromaDB & BM25-Index...")
 def load_retriever():
     client = chromadb.PersistentClient(path=str(DB_DIR))
     try:
         collection = client.get_collection(name=COLLECTION_NAME)
-    except chromadb.errors.NotFoundError:
+    except (chromadb.errors.NotFoundError, ValueError):
         return None
 
     stored = collection.get(include=["documents", "metadatas"])
@@ -73,22 +87,41 @@ def load_retriever():
     if not all_ids:
         return None
 
-    doc_lookup = {
-        doc_id: (doc, meta)
-        for doc_id, doc, meta in zip(all_ids, all_docs, all_metas)
-    }
+    doc_lookup = dict(zip(all_ids, zip(all_docs, all_metas)))
     bm25 = build_bm25(all_ids, all_docs)
     return collection, bm25, all_ids, doc_lookup
 
 
+@st.cache_data(show_spinner=False)
+def list_doc_files() -> list[str]:
+    if not DOCS_DIR.exists():
+        return []
+    return sorted(
+        p.relative_to(DOCS_DIR).as_posix()
+        for p in DOCS_DIR.rglob("*")
+        if p.is_file()
+        and not p.name.startswith("~$")
+        and p.suffix.lower() in SUPPORTED_EXTS
+    )
+
+
 def resolve_doc_path(source: str) -> Path | None:
-    docs_root = DOCS_DIR.resolve()
-    candidate = (docs_root / source).resolve()
+    candidate = (DOCS_ROOT / source).resolve()
     try:
-        candidate.relative_to(docs_root)
+        candidate.relative_to(DOCS_ROOT)
     except ValueError:
         return None
     return candidate if candidate.is_file() else None
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def read_file_bytes(path_str: str, mtime: float) -> bytes:
+    return Path(path_str).read_bytes()
+
+
+@st.cache_data(show_spinner=False, max_entries=32)
+def read_text_file(path_str: str, mtime: float) -> str:
+    return Path(path_str).read_text(encoding="utf-8", errors="replace")
 
 
 def strip_chunk_header(chunk_text: str) -> str:
@@ -98,12 +131,72 @@ def strip_chunk_header(chunk_text: str) -> str:
     return chunk_text.strip()
 
 
-@st.cache_data(show_spinner=False)
+def prepare_image_bytes(raw: bytes) -> bytes:
+    """Fix EXIF orientation and cap resolution to speed up local VLM inference."""
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            exif = img.getexif()
+            needs_rotate = exif.get(274, 1) != 1
+            needs_resize = max(img.size) > _MAX_UPLOAD_IMG_DIM
+            if not needs_rotate and not needs_resize and len(raw) <= _MAX_UPLOAD_IMG_BYTES:
+                return raw
+
+            if needs_rotate:
+                img = ImageOps.exif_transpose(img)
+            if needs_resize:
+                img.thumbnail(
+                    (_MAX_UPLOAD_IMG_DIM, _MAX_UPLOAD_IMG_DIM),
+                    Image.Resampling.LANCZOS,
+                )
+
+            if img.mode in ("RGBA", "LA", "P"):
+                bg = Image.new("RGB", img.size, (255, 255, 255))
+                rgba = img.convert("RGBA")
+                bg.paste(rgba, mask=rgba.getchannel("A"))
+                img = bg
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
+
+            out = io.BytesIO()
+            img.save(out, format="JPEG", quality=88, optimize=True)
+            return out.getvalue()
+    except Exception:
+        return raw
+
+
+def _find_chunk_span(raw_text: str, chunk_body: str) -> tuple[int, int] | None:
+    if not chunk_body:
+        return None
+    idx = raw_text.find(chunk_body)
+    if idx != -1:
+        return idx, idx + len(chunk_body)
+
+    tokens = chunk_body.split()
+    if len(tokens) < 4:
+        return None
+
+    head_pat = r"\s+".join(re.escape(t) for t in tokens[:12])
+    m_start = re.search(head_pat, raw_text)
+    if not m_start:
+        return None
+
+    start = m_start.start()
+    if len(tokens) <= 12:
+        return start, m_start.end()
+
+    tail_pat = r"\s+".join(re.escape(t) for t in tokens[-8:])
+    window_end = min(len(raw_text), start + int(len(chunk_body) * 1.5) + 128)
+    m_end = re.search(tail_pat, raw_text[m_start.end() : window_end])
+    if m_end:
+        return start, m_start.end() + m_end.end()
+    return start, m_start.end()
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
 def render_pdf_page(
-    path_str: str, _mtime: float, page_num: int, highlight_text: str
-) -> tuple[bytes, int, int]:
+    path_str: str, mtime: float, page_num: int, highlight_text: str
+) -> tuple[bytes, int, int, int]:
     """Render a PDF page to PNG bytes, highlighting matching text snippets."""
-    _ = _mtime
     with pymupdf.open(path_str) as doc:
         total = len(doc)
         safe_page = max(1, min(page_num, total))
@@ -111,25 +204,44 @@ def render_pdf_page(
         highlights = 0
 
         if highlight_text:
-            body = strip_chunk_header(highlight_text)
-            fragments = [
-                re.sub(r"\s+", " ", line).strip()
-                for line in body.splitlines()
-                if len(line.strip()) >= 20
-            ]
-            if not fragments and len(body) >= 12:
-                fragments = [re.sub(r"\s+", " ", body)[:80]]
+            body = _DEHYPHEN_RE.sub("", strip_chunk_header(highlight_text))
+            seen_frags: set[str] = set()
+            fragments: list[str] = []
+            for line in body.splitlines():
+                norm = _WS_RE.sub(" ", line).strip()
+                if len(norm) >= 12 and norm not in seen_frags:
+                    seen_frags.add(norm)
+                    fragments.append(norm)
 
-            for frag in fragments[:8]:
-                rects = page.search_for(frag[:90])
-                if not rects and len(frag) > 45:
-                    rects = page.search_for(frag[:45])
-                for rect in rects[:2]:
-                    page.add_highlight_annot(rect)
+            if not fragments:
+                flat = _WS_RE.sub(" ", body).strip()
+                if len(flat) >= 8:
+                    fragments = [flat[:90]]
+
+            seen_boxes: set[tuple[float, float, float, float]] = set()
+            for frag in fragments[:10]:
+                quads = page.search_for(frag[:90], quads=True)
+                if not quads and len(frag) > 45:
+                    quads = page.search_for(frag[:45], quads=True)
+                if not quads and len(frag) > 60:
+                    mid = len(frag) // 4
+                    quads = page.search_for(frag[mid : mid + 45], quads=True)
+
+                for q in quads[:2]:
+                    r = q.rect
+                    box = (round(r.x0, 1), round(r.y0, 1), round(r.x1, 1), round(r.y1, 1))
+                    if box in seen_boxes:
+                        continue
+                    seen_boxes.add(box)
+                    page.add_highlight_annot(q)
                     highlights += 1
+                    if highlights >= 16:
+                        break
+                if highlights >= 16:
+                    break
 
         pix = page.get_pixmap(dpi=150, annots=True)
-        return pix.tobytes("png"), total, highlights
+        return pix.tobytes("png"), safe_page, total, highlights
 
 
 def _iter_pptx_shapes(shapes):
@@ -140,17 +252,22 @@ def _iter_pptx_shapes(shapes):
             yield shape
 
 
-@st.cache_data(show_spinner=False)
-def read_pptx_slide(path_str: str, _mtime: float, slide_num: int) -> dict:
-    _ = _mtime
-    prs = Presentation(path_str)
+@st.cache_resource(show_spinner=False, max_entries=6)
+def _open_pptx(path_str: str, mtime: float) -> Presentation:
+    return Presentation(path_str)
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
+def read_pptx_slide(path_str: str, mtime: float, slide_num: int) -> dict:
+    prs = _open_pptx(path_str, mtime)
     total = len(prs.slides)
     safe_slide = max(1, min(slide_num, total))
     slide = prs.slides[safe_slide - 1]
 
     title_shape = slide.shapes.title
+    title_id = title_shape.shape_id if title_shape else None
     title = (
-        re.sub(r"\s+", " ", title_shape.text).strip()
+        _WS_RE.sub(" ", title_shape.text).strip()
         if title_shape and title_shape.has_text_frame
         else ""
     )
@@ -158,15 +275,17 @@ def read_pptx_slide(path_str: str, _mtime: float, slide_num: int) -> dict:
     blocks: list[tuple[str, str]] = []
     images: list[bytes] = []
     for shape in _iter_pptx_shapes(slide.shapes):
-        if shape.has_text_frame:
+        if shape.has_text_frame and shape.shape_id != title_id:
             lines = [p.text.strip() for p in shape.text_frame.paragraphs if p.text.strip()]
-            text = "\n".join(lines)
-            if text and text != title:
-                blocks.append(("text", text))
+            if lines:
+                blocks.append(("text", "\n".join(lines)))
         if shape.has_table:
             rows = []
             for r_idx, row in enumerate(shape.table.rows):
-                cells = [c.text.strip().replace("\n", " ") for c in row.cells]
+                cells = [
+                    c.text.strip().replace("\n", " ").replace("|", "\\|")
+                    for c in row.cells
+                ]
                 rows.append("| " + " | ".join(cells) + " |")
                 if r_idx == 0:
                     rows.append("| " + " | ".join(["---"] * len(cells)) + " |")
@@ -211,10 +330,6 @@ def open_viewer(
     }
 
 
-def close_viewer() -> None:
-    st.session_state.viewer = None
-
-
 def step_viewer(field: str, delta: int, total: int) -> None:
     if st.session_state.viewer:
         current = st.session_state.viewer.get(field, 1)
@@ -251,52 +366,66 @@ def run_indexing(uploaded_files, force_rebuild: bool = False) -> None:
     if saved:
         st.session_state.uploader_key += 1
     load_retriever.clear()
+    list_doc_files.clear()
 
 
 def ollama_text_stream(messages: list[dict]):
-    buffer = ""
+    buf = ""
     in_think = False
-    started = False
+    emitted_any = False
 
-    for part in ollama.chat(
+    client = get_ollama_client()
+    for part in client.chat(
         model=CHAT_MODEL, think=False, messages=messages, stream=True
     ):
         token = part["message"].get("content", "")
         if not token:
             continue
 
-        if not started:
-            buffer += token
-            stripped = buffer.lstrip()
-            if not stripped:
-                continue
-            if "<think>" in stripped:
-                started = True
-                if "</think>" in buffer:
-                    after = buffer.split("</think>", 1)[1].lstrip()
-                    if after:
-                        yield after
-                    buffer = ""
+        buf += token
+        while buf:
+            if in_think:
+                end_idx = buf.find(_CLOSE_THINK)
+                if end_idx != -1:
+                    buf = buf[end_idx + len(_CLOSE_THINK) :].lstrip()
                     in_think = False
-                else:
-                    in_think = True
-            elif len(stripped) >= 7 or not "<think>".startswith(stripped):
-                yield buffer
-                buffer = ""
-                started = True
-        elif in_think:
-            buffer += token
-            if "</think>" in buffer:
-                after = buffer.split("</think>", 1)[1].lstrip()
-                if after:
-                    yield after
-                buffer = ""
-                in_think = False
-        else:
-            yield token
+                    continue
+                if len(buf) >= len(_CLOSE_THINK):
+                    buf = buf[-(len(_CLOSE_THINK) - 1) :]
+                break
 
-    if buffer and not in_think:
-        yield buffer
+            start_idx = buf.find(_OPEN_THINK)
+            if start_idx != -1:
+                before = buf[:start_idx]
+                if not emitted_any:
+                    before = before.lstrip()
+                if before:
+                    yield before
+                    emitted_any = True
+                buf = buf[start_idx + len(_OPEN_THINK) :]
+                in_think = True
+                continue
+
+            lt_idx = buf.rfind("<")
+            if lt_idx != -1 and _OPEN_THINK.startswith(buf[lt_idx:]):
+                emit = buf[:lt_idx]
+                buf = buf[lt_idx:]
+            else:
+                emit = buf
+                buf = ""
+
+            if not emitted_any:
+                emit = emit.lstrip()
+            if emit:
+                yield emit
+                emitted_any = True
+            break
+
+    if buf and not in_think:
+        if not emitted_any:
+            buf = buf.lstrip()
+        if buf:
+            yield buf
 
 
 # --- UI Components ---
@@ -363,22 +492,31 @@ def render_citations(hits: list[dict], msg_idx: int, search_query: str | None = 
             st.code(hit["text"], language=None)
 
 
-def render_source_viewer(viewer: dict) -> None:
+@st.fragment
+def render_source_viewer() -> None:
+    viewer = st.session_state.viewer
+    if not viewer:
+        return
+
     source = viewer["source"]
     hit = viewer.get("hit")
     file_path = resolve_doc_path(source)
+    mtime = file_path.stat().st_mtime if file_path else 0.0
 
     header_col, dl_col, close_col = st.columns([5, 1.5, 1])
     header_col.subheader(Path(source).name)
     if file_path:
         dl_col.download_button(
             "⬇ Datei",
-            data=file_path.read_bytes(),
+            data=read_file_bytes(str(file_path), mtime),
             file_name=file_path.name,
             use_container_width=True,
             key="viewer_download_btn",
         )
-    close_col.button("✕", on_click=close_viewer, help="Viewer schließen", use_container_width=True)
+    if close_col.button("✕", key="viewer_close_btn", help="Viewer schließen", use_container_width=True):
+        st.session_state.viewer = None
+        st.rerun(scope="app")
+
     st.caption(f"Pfad: `docs/{source}`")
 
     if not file_path:
@@ -389,18 +527,20 @@ def render_source_viewer(viewer: dict) -> None:
 
     with tab_doc:
         suffix = file_path.suffix.lower()
-        mtime = file_path.stat().st_mtime
 
         if suffix == ".pdf":
             is_cited_page = hit is not None and viewer["page"] == viewer.get("cited_page")
             hl_text = hit["text"] if is_cited_page else ""
-            png_bytes, total_pages, hl_count = render_pdf_page(
+            png_bytes, safe_page, total_pages, hl_count = render_pdf_page(
                 str(file_path), mtime, viewer["page"], hl_text
             )
+            viewer["page"] = safe_page
+
             nav1, nav2, nav3 = st.columns([1, 2, 1])
             nav1.button(
                 "◀ Zurück",
-                disabled=viewer["page"] <= 1,
+                key="viewer_pdf_prev",
+                disabled=safe_page <= 1,
                 on_click=step_viewer,
                 args=("page", -1, total_pages),
                 use_container_width=True,
@@ -408,12 +548,13 @@ def render_source_viewer(viewer: dict) -> None:
             badge = " · markiert" if hl_count > 0 else ""
             nav2.markdown(
                 f"<div style='text-align:center; padding-top:6px;'>"
-                f"<strong>Seite {viewer['page']} / {total_pages}</strong>{badge}</div>",
+                f"<strong>Seite {safe_page} / {total_pages}</strong>{badge}</div>",
                 unsafe_allow_html=True,
             )
             nav3.button(
                 "Weiter ▶",
-                disabled=viewer["page"] >= total_pages,
+                key="viewer_pdf_next",
+                disabled=safe_page >= total_pages,
                 on_click=step_viewer,
                 args=("page", 1, total_pages),
                 use_container_width=True,
@@ -423,25 +564,30 @@ def render_source_viewer(viewer: dict) -> None:
 
         elif suffix == ".pptx":
             slide_data = read_pptx_slide(str(file_path), mtime, viewer["slide"])
+            safe_slide = slide_data["slide"]
             total_slides = slide_data["total"]
+            viewer["slide"] = safe_slide
+
             nav1, nav2, nav3 = st.columns([1, 2, 1])
             nav1.button(
                 "◀ Zurück",
-                disabled=slide_data["slide"] <= 1,
+                key="viewer_pptx_prev",
+                disabled=safe_slide <= 1,
                 on_click=step_viewer,
                 args=("slide", -1, total_slides),
                 use_container_width=True,
             )
-            is_cited = hit is not None and slide_data["slide"] == viewer.get("cited_slide")
+            is_cited = hit is not None and safe_slide == viewer.get("cited_slide")
             badge = " · zitiert" if is_cited else ""
             nav2.markdown(
                 f"<div style='text-align:center; padding-top:6px;'>"
-                f"<strong>Folie {slide_data['slide']} / {total_slides}</strong>{badge}</div>",
+                f"<strong>Folie {safe_slide} / {total_slides}</strong>{badge}</div>",
                 unsafe_allow_html=True,
             )
             nav3.button(
                 "Weiter ▶",
-                disabled=slide_data["slide"] >= total_slides,
+                key="viewer_pptx_next",
+                disabled=safe_slide >= total_slides,
                 on_click=step_viewer,
                 args=("slide", 1, total_slides),
                 use_container_width=True,
@@ -463,30 +609,32 @@ def render_source_viewer(viewer: dict) -> None:
                 st.image(str(file_path), use_container_width=True)
 
         elif suffix in {".txt", ".md"}:
-            raw_text = file_path.read_text(encoding="utf-8", errors="replace")
+            raw_text = read_text_file(str(file_path), mtime)
             chunk_body = strip_chunk_header(hit["text"]) if hit else ""
+            span = _find_chunk_span(raw_text, chunk_body)
             with st.container(height=620, border=True):
                 if suffix == ".md":
-                    if chunk_body and chunk_body in raw_text:
-                        before, after = raw_text.split(chunk_body, 1)
+                    if span:
+                        s, e = span
+                        before, match, after = raw_text[:s], raw_text[s:e], raw_text[e:]
                         if before.strip():
                             st.markdown(before)
-                        st.warning(f"**Zitierte Stelle:**\n\n{chunk_body}")
+                        st.warning(f"**Zitierte Stelle:**\n\n{match}")
                         if after.strip():
                             st.markdown(after)
                     else:
                         st.markdown(raw_text)
                 else:
-                    escaped = html.escape(raw_text)
-                    if chunk_body:
-                        esc_chunk = html.escape(chunk_body)
-                        if esc_chunk in escaped:
-                            escaped = escaped.replace(
-                                esc_chunk,
-                                f"<mark class='rag-mark'>{esc_chunk}</mark>",
-                                1,
-                            )
-                    st.markdown(f"<div class='rag-pre'>{escaped}</div>", unsafe_allow_html=True)
+                    if span:
+                        s, e = span
+                        rendered = (
+                            html.escape(raw_text[:s])
+                            + f"<mark class='rag-mark'>{html.escape(raw_text[s:e])}</mark>"
+                            + html.escape(raw_text[e:])
+                        )
+                    else:
+                        rendered = html.escape(raw_text)
+                    st.markdown(f"<div class='rag-pre'>{rendered}</div>", unsafe_allow_html=True)
         else:
             st.info("Für diesen Dateityp ist keine Vorschau verfügbar.")
 
@@ -558,18 +706,11 @@ with st.sidebar:
         with st.expander("Letztes Index-Log", expanded=False):
             st.code(st.session_state.last_index_log, language=None)
 
-    doc_files = (
-        sorted(
-            p.relative_to(DOCS_DIR).as_posix()
-            for p in DOCS_DIR.rglob("*")
-            if p.is_file()
-            and not p.name.startswith("~$")
-            and p.suffix.lower() in SUPPORTED_EXTS
-        )
-        if DOCS_DIR.exists()
-        else []
-    )
+    doc_files = list_doc_files()
     with st.expander(f"Dateien in docs/ ({len(doc_files)})", expanded=False):
+        if st.button("↻ Liste aktualisieren", use_container_width=True):
+            list_doc_files.clear()
+            st.rerun()
         if not doc_files:
             st.caption("Ordner ist leer.")
         for idx, rel in enumerate(doc_files):
@@ -625,12 +766,12 @@ with col_chat:
 
 if col_viewer is not None:
     with col_viewer:
-        render_source_viewer(st.session_state.viewer)
+        render_source_viewer()
 
 # --- Handle New Submission ---
 if submission and retriever is not None:
     collection, bm25, all_ids, doc_lookup = retriever
-    attached_bytes = [f.getvalue() for f in submission.files]
+    attached_bytes = [prepare_image_bytes(f.getvalue()) for f in submission.files]
     question = submission.text.strip()
     if not question and attached_bytes:
         question = "Transkribiere und erkläre dieses Bild anhand des Kontexts."

@@ -1,6 +1,8 @@
-chromadb
-pymupdf
-python-pptx
-rank-bm25
-ollama
+chromadb>=1.0.0
+numpy>=1.26.0
+ollama>=0.5.0
+pillow>=10.0.0
+pymupdf>=1.24.3
+python-pptx>=1.0.2
+rank-bm25>=0.2.2
 streamlit>=1.43.0
