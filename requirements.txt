@@ -1,0 +1,6 @@
+chromadb
+pymupdf
+python-pptx
+rank-bm25
+ollama
+streamlit>=1.43.0
