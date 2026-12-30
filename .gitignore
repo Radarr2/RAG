@@ -2,3 +2,6 @@
 __pycache__/
 .rag_cache/
 chroma_db/
+.vscode/
+docs/*
+!docs/.gitkeep
