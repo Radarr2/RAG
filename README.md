@@ -60,7 +60,9 @@ streamlit run app.py
 
 ## Limitations / next steps
 
-- No automated tests yet — chunking and tokenization are the first candidates.
+- Unit tests cover the pure logic (tokenization, chunking, citations) with
+  heavy dependencies stubbed, so they run without Ollama or ChromaDB:
+  `pip install pytest && python -m pytest tests -q`
 - Retrieval quality is tuned on my lecture corpus, not benchmarked formally.
   Planned: a small golden set of questions with known source pages, scored
   with Recall@5 / MRR, so changes are measured instead of guessed.
